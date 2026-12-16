@@ -9,6 +9,22 @@ Android, no ADB, no root. Everything is done through macOS's own tools:
 `osascript` / System Events, `cliclick`, `screencapture`, `say`, `pbcopy`,
 `mdfind`, Vision OCR and the Accessibility API.
 
+
+## Installation
+
+```bash
+git clone https://github.com/aycodewith-tech/arils-mac.git
+cd arils-mac
+
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt   # or: pip install requests
+
+# Optional extras
+pip install aiohttp beautifulsoup4 playwright
+playwright install chromium
+```
+
 ```
 app.py        entry point, web UI, HTTP server
 brain.py      prompts, memory, providers, agent loop, subagents
