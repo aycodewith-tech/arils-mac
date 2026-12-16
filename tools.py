@@ -1,0 +1,1661 @@
+"""
+ARIA — tools.py  (macOS)
+=======================
+Devices, storage, plugins, MCP, tool schemas and prompts — adapted for macOS.
+
+Everything that *does* something — talking to the Mac, the filesystem,
+plugins, MCP servers — and the static descriptions of those tools lives here.
+Imported by ``brain.py`` and re-exported through ``app.py`` so
+``from app import *`` (and ``python3 app.py``) keeps working exactly as before.
+"""
+from __future__ import annotations
+
+import os, sys, re, json, time, uuid, queue, shlex, shutil, signal, socket
+import base64, hashlib, threading, subprocess, tempfile, argparse, platform
+import logging, webbrowser, textwrap
+from datetime import datetime, timedelta
+from collections import OrderedDict
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
+from typing import Optional, Any
+
+# ============================================================================
+# BOOTSTRAP
+# ============================================================================
+VERSION = "ARIA 2.0.1 (macOS)"
+BRAND = "ARIA"
+TAGLINE = "Mac Reasoning & Intelligence Agent"
+
+def _which(cmd): return shutil.which(cmd) is not None
+def _is_termux(): return False            # kept for API compatibility
+def _is_mac(): return sys.platform == "darwin"
+def _has_pkg_mgr(): return _which("brew")
+
+def _pip_install(pkg):
+    try:
+        r = subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", pkg],
+                            capture_output=True, timeout=120)
+        return r.returncode == 0
+    except Exception: return False
+
+def _pkg_install(pkg):
+    if not _has_pkg_mgr(): return False
+    try:
+        print(f"  installing brew pkg: {pkg}...", file=sys.stderr, flush=True)
+        r = subprocess.run(["brew", "install", pkg], capture_output=True, timeout=600)
+        return r.returncode == 0
+    except Exception: return False
+
+MAC_CLI_TOOLS = ["cliclick"]
+
+def bootstrap_dependencies():
+    print(f"[{BRAND}] checking dependencies...", file=sys.stderr)
+    for module, pip_name in {"requests": "requests", "PIL": "Pillow"}.items():
+        try: __import__(module)
+        except ImportError:
+            print(f"  missing: {module} — installing", file=sys.stderr, flush=True)
+            if not _pip_install(pip_name):
+                print(f"  ⚠ could not install {pip_name}", file=sys.stderr)
+
+bootstrap_dependencies()
+
+try:
+    import requests
+    REQUESTS_OK = True
+except ImportError: REQUESTS_OK = False
+
+try:
+    from PIL import Image as _PILImage
+    PIL_OK = True
+except ImportError: PIL_OK = False
+
+try:
+    import xml.etree.ElementTree as ET
+    ET_OK = True
+except ImportError: ET_OK = False
+# ============================================================================
+# CONSTANTS
+# ============================================================================
+ARIA_HOME = os.path.expanduser("~/.aria")   # shared data dir (same as Android build)
+SETTINGS_FILE = os.path.join(ARIA_HOME, "settings.json")
+SESSIONS_FILE = os.path.join(ARIA_HOME, "sessions.json")
+HISTORY_FILE = os.path.join(ARIA_HOME, "history.json")
+SCHEDULES_FILE = os.path.join(ARIA_HOME, "schedules.json")
+LEARNINGS_FILE = os.path.join(ARIA_HOME, "learnings.json")
+MCP_FILE = os.path.join(ARIA_HOME, "mcp_servers.json")
+AUDIT_FILE = os.path.join(ARIA_HOME, "audit.log")
+PLUGINS_DIR = os.path.join(ARIA_HOME, "plugins")
+ATTACHMENTS_DIR = os.path.join(ARIA_HOME, "attachments")
+LOG_FILE = os.path.join(ARIA_HOME, "aria.log")
+SHORTCUTS_DIR = os.path.expanduser("~/.aria/shortcuts")
+DEFAULT_PORT = 8791
+
+for _d in (ARIA_HOME, PLUGINS_DIR, ATTACHMENTS_DIR):
+    os.makedirs(_d, exist_ok=True)
+
+logging.basicConfig(filename=LOG_FILE, level=logging.INFO,
+                    format="%(asctime)s %(levelname)s %(message)s")
+
+COLORS = {
+    "bg": "#0f172a", "panel": "#1e293b", "panel2": "#334155", "border": "#475569",
+    "text": "#e2e8f0", "dim": "#94a3b8", "primary": "#6366f1", "accent": "#8b5cf6",
+    "success": "#10b981", "warning": "#f59e0b", "danger": "#ef4444", "info": "#06b6d4",
+}
+
+PROVIDERS = {
+    "openai": {"label": "OpenAI", "default_model": "gpt-4o-mini",
+               "models": ["gpt-4o-mini", "gpt-4o", "gpt-4.1-mini", "gpt-4.1",
+                          "o4-mini", "o3-mini", "o1", "o3"],
+               "vision_models": ["gpt-4o-mini", "gpt-4o", "gpt-4.1-mini", "gpt-4.1",
+                                 "gpt-4-turbo", "o1", "o3"],
+               "key_env": "OPENAI_API_KEY",
+               "key_url": "https://platform.openai.com/api-keys", "adapter": "openai"},
+    "anthropic": {"label": "Anthropic", "default_model": "claude-sonnet-4-5",
+                  "models": ["claude-sonnet-4-5", "claude-opus-4-1",
+                             "claude-haiku-4-5", "claude-3-5-sonnet-latest"],
+                  "vision_models": ["claude-sonnet-4-5", "claude-opus-4-1",
+                                    "claude-haiku-4-5", "claude-3-5-sonnet-latest"],
+                  "key_env": "ANTHROPIC_API_KEY",
+                  "key_url": "https://console.anthropic.com/settings/keys", "adapter": "anthropic"},
+    "gemini": {"label": "Google Gemini", "default_model": "gemini-2.0-flash",
+               "models": ["gemini-2.0-flash", "gemini-1.5-flash-latest",
+                          "gemini-1.5-pro-latest"],
+               "vision_models": ["gemini-2.0-flash", "gemini-1.5-flash-latest",
+                                 "gemini-1.5-pro-latest"],
+               "key_env": "GEMINI_API_KEY",
+               "key_url": "https://aistudio.google.com/app/apikey", "adapter": "gemini"},
+    "deepseek": {"label": "DeepSeek", "default_model": "deepseek-chat",
+                 "models": ["deepseek-chat", "deepseek-reasoner"], "vision_models": [],
+                 "key_env": "DEEPSEEK_API_KEY",
+                 "key_url": "https://platform.deepseek.com/api_keys",
+                 "adapter": "openai", "base_url": "https://api.deepseek.com/chat/completions"},
+    "groq": {"label": "Groq", "default_model": "llama-3.3-70b-versatile",
+             "models": ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"],
+             "vision_models": [], "key_env": "GROQ_API_KEY",
+             "key_url": "https://console.groq.com/keys", "adapter": "openai",
+             "base_url": "https://api.groq.com/openai/v1/chat/completions"},
+    "openrouter": {"label": "OpenRouter", "default_model": "openai/gpt-4o-mini",
+                   "models": ["openai/gpt-4o-mini", "anthropic/claude-3.5-sonnet",
+                              "google/gemini-flash-1.5", "deepseek/deepseek-chat"],
+                   "vision_models": ["openai/gpt-4o-mini", "openai/gpt-4o",
+                                     "anthropic/claude-3.5-sonnet"],
+                   "key_env": "OPENROUTER_API_KEY",
+                   "key_url": "https://openrouter.ai/keys", "adapter": "openai",
+                   "base_url": "https://openrouter.ai/api/v1/chat/completions"},
+    "mistral": {"label": "Mistral", "default_model": "mistral-small-latest",
+                "models": ["mistral-small-latest", "mistral-large-latest"],
+                "vision_models": ["pixtral-12b-2409"],
+                "key_env": "MISTRAL_API_KEY",
+                "key_url": "https://console.mistral.ai/api-keys/",
+                "adapter": "openai",
+                "base_url": "https://api.mistral.ai/v1/chat/completions"},
+}
+# FILE UTILITIES
+# ============================================================================
+def atomic_write(path, text, mode=None):
+    d = os.path.dirname(os.path.abspath(path)) or "."
+    os.makedirs(d, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".aria_", dir=d)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text or ""); f.flush()
+            try: os.fsync(f.fileno())
+            except Exception: pass
+        if mode is not None:
+            try: os.chmod(tmp, mode)
+            except Exception: pass
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            try: os.remove(tmp)
+            except Exception: pass
+
+def atomic_write_json(path, data, mode=None):
+    atomic_write(path, json.dumps(data, indent=2, ensure_ascii=False), mode)
+
+def redact(s):
+    if not s: return s
+    return re.sub(r"(sk-[A-Za-z0-9_\-]{8,}|ghp_\w{20,}|xoxb-\w{10,}|AKIA[0-9A-Z]{16})",
+                  "[REDACTED]", str(s))
+
+# --- native Accessibility (AX) tree via pyobjc (fast, no AppleScript timeout) ---
+import importlib as _imp
+
+def _ax_available():
+    try:
+        _imp.import_module("ApplicationServices")
+        return True
+    except Exception:
+        return False
+
+def _ax_attr(el, name):
+    from ApplicationServices import AXUIElementCopyAttributeValue
+    try:
+        err, val = AXUIElementCopyAttributeValue(el, name, None)
+        return val if err == 0 else None
+    except Exception:
+        return None
+
+def _ax_walk(el, out, depth=0, limit=400):
+    if depth > 10 or len(out) >= limit:
+        return
+    try:
+        role = _ax_attr(el, "AXRole") or ""
+        title = _ax_attr(el, "AXTitle") or ""
+        desc = _ax_attr(el, "AXDescription") or ""
+        value = _ax_attr(el, "AXValue")
+        if value is not None and not isinstance(value, str):
+            value = ""
+        ident = _ax_attr(el, "AXIdentifier") or ""
+        pos = _ax_attr(el, "AXPosition"); size = _ax_attr(el, "AXSize")
+        x = y = w = h = 0
+        try:
+            from ApplicationServices import AXValueGetValue, kAXValueCGPointType, kAXValueCGSizeType
+            if pos is not None:
+                ok, p = AXValueGetValue(pos, kAXValueCGPointType, None)
+                if ok: x, y = int(p.x), int(p.y)
+            if size is not None:
+                ok, s = AXValueGetValue(size, kAXValueCGSizeType, None)
+                if ok: w, h = int(s.width), int(s.height)
+        except Exception:
+            pass
+        if role in ("AXButton", "AXTextField", "AXStaticText", "AXLink", "AXMenuItem",
+                    "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXComboBox",
+                    "AXTextArea", "AXRow", "AXCell", "AXMenuBarItem", "AXMenuButton"):
+            out.append({"role": role, "title": str(title), "value": str(value or ""),
+                        "desc": str(desc), "id": str(ident),
+                        "x": x, "y": y, "w": w, "h": h})
+        kids = _ax_attr(el, "AXChildren") or []
+        for k in kids:
+            _ax_walk(k, out, depth + 1, limit)
+    except Exception:
+        return
+
+def mac_ax_elements():
+    """Return a list of element dicts from the front-most app's AX tree."""
+    if not _ax_available():
+        return []
+    try:
+        from ApplicationServices import AXUIElementCreateApplication
+        import AppKit
+        app = AppKit.NSWorkspace.sharedWorkspace().frontmostApplication()
+        if app is None:
+            return []
+        ax_app = AXUIElementCreateApplication(app.processIdentifier())
+        out = []
+        for w in (_ax_attr(ax_app, "AXWindows") or []):
+            _ax_walk(w, out, 0, 400)
+        return out
+    except Exception:
+        return []
+
+
+
+def mac_ocr(png_bytes):
+    """OCR a PNG with macOS's native Vision framework (no external binary).
+
+    Returns the recognized text, or None when Vision/pyobjc is unavailable.
+    """
+    try:
+        import Vision, Quartz
+        from Foundation import NSData
+    except Exception:
+        return None
+    try:
+        data = NSData.dataWithBytes_length_(png_bytes, len(png_bytes))
+        handler = Vision.VNImageRequestHandler.alloc().initWithData_options_(data, {})
+        req = Vision.VNRecognizeTextRequest.alloc().init()
+        try:
+            req.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate)
+        except Exception:
+            pass
+        try:
+            req.setUsesLanguageCorrection_(True)
+        except Exception:
+            pass
+        ok, err = handler.performRequests_error_([req], None)
+        if not ok:
+            return None
+        lines = []
+        for obs in (req.results() or []):
+            try:
+                cand = obs.topCandidates_(1)
+                if cand and len(cand):
+                    lines.append(str(cand[0].string()))
+            except Exception:
+                pass
+        return "\n".join(lines)
+    except Exception:
+        return None
+
+
+def safe_filename(s): return re.sub(r"[^\w\-.]", "_", str(s)) or "x"
+def shq(s): return shlex.quote(str(s))
+# MAC DEVICE
+# ============================================================================
+MAC_HELPER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mac_helper.swift")
+
+class MacDevice:
+    """macOS host device.
+
+    Same interface as the old MacDevice so ``brain.py``'s tool dispatch
+    keeps working unchanged: ``mode`` is always "native" on macOS (there is
+    no root/adb split — the agent runs directly on the host), ``info`` is
+    filled from ``sw_vers``/``sysctl``, and the action methods map to the
+    macOS equivalents (cliclick, AppleScript, System Events, Vision OCR).
+
+    ``adb``-style helpers (pair_wireless/connect_wireless) are kept as
+    thin no-ops because they are only reachable from the Android-specific
+    HTTP endpoints, which have been removed in the Mac build.
+    """
+
+    def __init__(self):
+        self.mode = "native"
+        self.serial = None
+        self.info = {}
+        self._ax_cache = {}
+        self._load_info()
+
+    # -- probing -----------------------------------------------------------
+    def refresh_mode(self):
+        """There is no access mode to wait for on macOS: re-read info."""
+        self.mode = "native"
+        self._load_info()
+        return True
+
+    def _load_info(self):
+        def _out(cmd):
+            try:
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=6)
+                return (r.stdout or "").strip()
+            except Exception:
+                return ""
+        sw = _out(["sw_vers", "-productVersion"])
+        if sw: self.info["macos"] = sw
+        self.info["model"] = _out(["sysctl", "-n", "hw.model"]) or "Mac"
+        try:
+            mem = int(_out(["sysctl", "-n", "hw.memsize"]) or 0)
+            if mem: self.info["memory_gb"] = round(mem / (1024 ** 3), 1)
+        except Exception:
+            pass
+        self.info["hostname"] = _out(["hostname"])
+        self.info["arch"] = platform.machine()
+        self.info["device"] = self.info.get("model", "Mac")
+        self.info["platform"] = "macOS"
+        self.info["acc"] = "granted" if self._has_accessibility() else "not-granted"
+        try:
+            import shutil as _sh
+            self.info["cli"] = {t: bool(_sh.which(t)) for t in
+                                ("cliclick", "osascript", "screencapture", "say", "swiftc")}
+        except Exception:
+            pass
+
+    # -- permission probes -------------------------------------------------
+    def _has_accessibility(self):
+        """Ask the OS whether this process is trusted for Accessibility."""
+        try:
+            r = subprocess.run(
+                ["osascript", "-e",
+                 'tell application "System Events" to return (UI elements enabled)'],
+                capture_output=True, text=True, timeout=8)
+            return "true" in (r.stdout or "").lower()
+        except Exception:
+            return False
+
+    # -- shell -------------------------------------------------------------
+    def shell(self, cmd, timeout=30):
+        """Run a shell command on the Mac (zsh -lc so the user's PATH applies)."""
+        try:
+            r = subprocess.run(["/bin/zsh", "-lc", cmd], capture_output=True,
+                               text=True, timeout=timeout)
+            out = (r.stdout or "")
+            if r.returncode != 0 and r.stderr:
+                out += ("\n" if out else "") + r.stderr
+            return r.returncode == 0, out
+        except subprocess.TimeoutExpired:
+            return False, f"timeout ({timeout}s)"
+        except Exception as e:
+            return False, f"{type(e).__name__}: {e}"
+
+    def _osascript(self, script, timeout=15):
+        try:
+            r = subprocess.run(["osascript", "-e", script], capture_output=True,
+                               text=True, timeout=timeout)
+            return r.returncode == 0, (r.stdout or r.stderr or "").strip()
+        except subprocess.TimeoutExpired:
+            return False, f"timeout ({timeout}s)"
+        except Exception as e:
+            return False, f"{type(e).__name__}: {e}"
+
+    # -- screen ------------------------------------------------------------
+    def screen_size(self):
+        """Logical screen size in points (the coordinate space cliclick uses)."""
+        ok, out = self._osascript(
+            'tell application "Finder" to get bounds of window of desktop')
+        if ok:
+            try:
+                nums = [int(float(x.strip())) for x in out.split(",")]
+                if len(nums) == 4:
+                    return (nums[2], nums[3])
+            except Exception:
+                pass
+        try:
+            r = subprocess.run(["system_profiler", "SPDisplaysDataType"],
+                               capture_output=True, text=True, timeout=10)
+            m = re.search(r"Resolution:\s*(\d+)\s*x\s*(\d+)", r.stdout or "")
+            if m: return (int(m.group(1)), int(m.group(2)))
+        except Exception:
+            pass
+        return (1440, 900)
+
+    def screenshot_bytes(self, path=None):
+        """Take a real screenshot with ``screencapture``. Returns PNG bytes (or None).
+
+        Same signature as the Android build (returns bytes or None) so the
+        ``screenshot`` / ``see_screen`` dispatch in brain.py works unchanged.
+        """
+        tmp = path or os.path.join(tempfile.gettempdir(), f"aria_shot_{uuid.uuid4().hex[:8]}.png")
+        try:
+            r = subprocess.run(["screencapture", "-x", "-t", "png", tmp],
+                               capture_output=True, timeout=20)
+            if r.returncode != 0 or not os.path.exists(tmp):
+                self.last_error = (r.stderr or b"").decode("utf-8", "ignore") or \
+                    "screencapture failed (Screen Recording permission?)"
+                return None
+            with open(tmp, "rb") as f:
+                data = f.read()
+            try: os.unlink(tmp)
+            except Exception: pass
+            return data
+        except Exception as e:
+            self.last_error = f"{type(e).__name__}: {e}"
+            return None
+
+    # -- input -------------------------------------------------------------
+    def _cliclick(self, *args):
+        if not _which("cliclick"):
+            return False, ("cliclick is not installed — input automation needs it. "
+                           "Install with: brew install cliclick")
+        try:
+            r = subprocess.run(["cliclick", *args], capture_output=True, text=True, timeout=15)
+            return r.returncode == 0, (r.stdout or r.stderr).strip()
+        except Exception as e:
+            return False, f"{type(e).__name__}: {e}"
+
+    def tap(self, x, y):
+        if not _which("cliclick"):
+            return self._osascript(
+                f'tell application "System Events" to click at {{{int(x)}, {int(y)}}}')
+        return self._cliclick(f"c:{int(x)},{int(y)}")
+
+    def swipe(self, x1, y1, x2, y2, duration=300):
+        """Drag on the Mac. cliclick has no drag; use System Events mouse path."""
+        if not _which("cliclick"):
+            return False, "cliclick not installed — cannot drag"
+        try:
+            steps = max(2, min(20, int(duration) // 30))
+            cmds = [f"dd:{int(x1)},{int(y1)}"]
+            for i in range(1, steps + 1):
+                t = i / steps
+                cmds.append(f"dm:{int(x1 + (x2 - x1) * t)},{int(y1 + (y2 - y1) * t)}")
+            cmds.append(f"du:{int(x2)},{int(y2)}")
+            return self._cliclick(*cmds)
+        except Exception as e:
+            return False, str(e)
+
+    def type_text(self, text):
+        return self._osascript(
+            'tell application "System Events" to keystroke ' + json.dumps(str(text)))
+
+    # key name -> AppleScript key code (macOS virtual key codes)
+    KEYCODES = {
+        "return": 36, "enter": 36, "tab": 48, "space": 49, "delete": 51,
+        "backspace": 51, "esc": 53, "escape": 53,
+        "left": 123, "right": 124, "down": 125, "up": 126,
+        "home": 115, "end": 119, "pageup": 116, "pagedown": 121,
+        "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97,
+        "cmd": 55, "command": 55, "shift": 56, "alt": 58, "option": 58,
+        "ctrl": 59, "control": 59,
+    }
+
+    def press_key(self, key):
+        """Press a key. Accepts a name ('return', 'tab', 'esc', 'up' …),
+        a single character, or a numeric macOS key code."""
+        k = str(key).strip()
+        low = k.lower()
+        if low in self.KEYCODES:
+            code = self.KEYCODES[low]
+        elif k.isdigit():
+            code = int(k)
+        elif len(k) == 1:
+            return self._osascript(
+                'tell application "System Events" to keystroke ' + json.dumps(k))
+        else:
+            return False, (f"unknown key {key!r} — use a name like return/tab/esc/"
+                           f"up/down/left/right, a single character, or a numeric key code")
+        return self._osascript(f'tell application "System Events" to key code {code}')
+
+    # -- apps --------------------------------------------------------------
+    def launch_app(self, app, activity=None):
+        return self._osascript(f'tell application "{app}" to activate')
+
+    def force_stop(self, app):
+        return self._osascript(f'tell application "{app}" to quit')
+
+    def open_url(self, url):
+        try:
+            subprocess.run(["open", str(url)], timeout=10)
+            return True, f"opened {url}"
+        except Exception as e:
+            return False, str(e)
+
+    def list_packages(self):
+        """List installed .app bundles (relocated for macOS: Applications dir)."""
+        found = []
+        for d in ("/Applications", os.path.expanduser("~/Applications"),
+                  "/System/Applications"):
+            try:
+                for e in sorted(os.listdir(d)):
+                    if e.endswith(".app"):
+                        found.append(e[:-4])
+            except Exception:
+                pass
+        return found
+
+    # -- accessibility tree (macOS System Events) --------------------------
+    _AX_APPLESCRIPT = """
+on run argv
+  tell application "System Events"
+    set out to ""
+    set frontApp to first application process whose frontmost is true
+    set procName to name of frontApp
+    tell frontApp
+      try
+        set wins to windows
+        repeat with w in wins
+          set out to out & "WINDOW|" & (name of w) & "|" & (position of w as string) & "|" & (size of w as string) & linefeed
+          try
+            set els to entire contents of w
+            repeat with e in els
+              try
+                set r to role of e
+                if r is in {"AXButton", "AXTextField", "AXStaticText", "AXLink", "AXMenuItem", "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXComboBox", "AXTextArea", "AXRow", "AXCell", "AXMenuBarItem", "AXMenuButton"} then
+                  set t to ""
+                  try
+                    set t to name of e
+                  end try
+                  if t is missing value then set t to ""
+                  set v to ""
+                  try
+                    set v to value of e
+                  end try
+                  if v is missing value then set v to ""
+                  set p to ""
+                  try
+                    set p to position of e as string
+                  end try
+                  set sz to ""
+                  try
+                    set sz to size of e as string
+                  end try
+                  set en to "true"
+                  try
+                    if enabled of e is false then set en to "false"
+                  end try
+                  set out to out & r & "|" & t & "|" & v & "|" & p & "|" & sz & "|" & en & linefeed
+                end if
+              end try
+            end repeat
+          end try
+        end repeat
+      end try
+    end tell
+    return out
+  end tell
+end run
+"""
+
+    def ui_dump(self):
+        """Dump the front-most app's accessibility tree as text, one element per line.
+
+        Uses pyobjc AXUIElement (fast, capped at 400 nodes). Format:
+        ROLE|title|value|position|size|enabled  — same shape as the Android build.
+        """
+        els = mac_ax_elements()
+        if not els:
+            if not _ax_available():
+                return "PERMISSION: pyobjc ApplicationServices not installed"
+            return ""
+        lines = []
+        for e in els:
+            lines.append(f"{e['role']}|{e['title']}|{e['value']}|"
+                         f"{{{e['x']}, {e['y']}}}|{{{e['w']}, {e['h']}}}|true")
+        return "\n".join(lines)
+
+    def find_elements(self, text=None, resource_id=None, class_name=None, package=None):
+        """Find accessibility elements matching text (macOS System Events).
+
+        Returns the same list-of-dicts shape the Android build used, so
+        ``click_element`` and ``wait_for_element`` in brain.py work unchanged.
+        """
+        raw = self.ui_dump()
+        if not raw or raw.startswith("PERMISSION"): return []
+        results = []
+        for line in raw.splitlines():
+            parts = line.split("|")
+            if len(parts) < 6: continue
+            role, title, value, pos, size, enabled = parts[:6]
+            if not role.startswith("AX"): continue
+            if text is not None:
+                hay = (title + " " + value).lower()
+                if text.lower() not in hay: continue
+            if class_name and role != class_name: continue
+            try:
+                px, py = [int(float(x.strip())) for x in pos.strip("{}() ").split(",")[:2]]
+                sw, sh = [int(float(x.strip())) for x in size.strip("{}() ").split(",")[:2]]
+            except Exception:
+                px = py = sw = sh = 0
+            cx, cy = px + sw // 2, py + sh // 2
+            results.append({
+                "text": title, "resource_id": value, "class": role,
+                "package": "macOS", "content_desc": value,
+                "bounds": (px, py, px + sw, py + sh), "center": (cx, cy),
+                "clickable": role in ("AXButton", "AXLink", "AXMenuItem", "AXCheckBox",
+                                      "AXRadioButton", "AXRow", "AXCell", "AXMenuButton"),
+                "enabled": enabled.strip().lower() != "false",
+            })
+        return results
+
+    def click_element(self, text=None, resource_id=None, class_name=None, index=0):
+        matches = self.find_elements(text=text, resource_id=resource_id, class_name=class_name)
+        if not matches:
+            return False, f"no element matching text={text!r} role={class_name!r}"
+        if index >= len(matches):
+            return False, f"only {len(matches)} matches, wanted index {index}"
+        el = matches[index]; cx, cy = el["center"]
+        ok, msg = self.tap(cx, cy)
+        label = el["text"] or el["resource_id"] or el["class"] or "element"
+        return ok, f"clicked {label[:40]!r} at ({cx},{cy})"
+
+    def notify_all(self, text, title="ARIA"):
+        """macOS notification via osascript (replaces termux-notification)."""
+        return self._osascript(
+            'display notification ' + json.dumps(str(text)) +
+            ' with title ' + json.dumps(str(title)))
+
+    def wait(self, seconds):
+        time.sleep(float(seconds))
+        return True, f"waited {seconds}s"
+
+    def read_screen(self):
+        """Return all text visible on screen: native Vision OCR + AX tree text."""
+        parts = []
+        try:
+            png = self.screenshot_bytes()
+            if png:
+                t = mac_ocr(png)
+                if t: parts.append(t.strip())
+        except Exception:
+            pass
+        try:
+            for m in self.find_elements():
+                t = (m.get("text") or m.get("resource_id") or "").strip()
+                if t and t not in parts: parts.append(t)
+        except Exception:
+            pass
+        return "\n".join(p for p in parts if p).strip()
+
+    # -- Android-only helpers kept as honest no-ops -----------------------
+    def pair_wireless(self, pair_port, code):
+        return False, "Wireless ADB pairing is Android-only and not available on macOS."
+
+    def connect_wireless(self, connect_port=5555):
+        return False, "Wireless ADB connect is Android-only and not available on macOS."
+
+    def __repr__(self):
+        return (f"<MacDevice mode={self.mode} model={self.info.get('model', '?')!r} "
+                f"macos={self.info.get('macos', '?')!r}>")
+
+
+# SESSIONS + HISTORY
+# ============================================================================
+class Session:
+    def __init__(self, sid, title="", agent="", messages=None):
+        self.id = sid; self.title = title or "New chat"; self.agent = agent
+        self.messages = list(messages or [])
+        self.created = datetime.now().isoformat(timespec="seconds")
+        self.updated = self.created
+        self.last_run_incomplete = False
+        self.attachments = []
+
+    def to_dict(self):
+        return {"id": self.id, "title": self.title, "agent": self.agent,
+                "messages": self.messages[-80:], "created": self.created,
+                "updated": self.updated, "last_run_incomplete": self.last_run_incomplete,
+                "attachments": self.attachments[-30:]}
+
+    @classmethod
+    def from_dict(cls, d):
+        s = cls(d.get("id", ""), d.get("title", ""), d.get("agent", ""), d.get("messages") or [])
+        s.created = d.get("created", s.created); s.updated = d.get("updated", s.updated)
+        s.last_run_incomplete = bool(d.get("last_run_incomplete", False))
+        s.attachments = list(d.get("attachments") or [])
+        return s
+
+    def add(self, role, content):
+        self.messages.append({"role": role, "content": content or "",
+                              "ts": datetime.now().isoformat(timespec="seconds")})
+        if len(self.messages) > 80: self.messages = self.messages[-80:]
+        self.updated = datetime.now().isoformat(timespec="seconds")
+
+    def preview(self):
+        for m in reversed(self.messages):
+            if m.get("role") == "user" and (m.get("content") or "").strip():
+                return " ".join(str(m["content"]).split())[:60]
+        return ""
+
+class SessionStore:
+    def __init__(self):
+        self.sessions = {}; self.order = []; self.current_id = ""
+        self.lock = threading.RLock(); self._load()
+        if not self.order: self.create("Main")
+
+    def _load(self):
+        if not os.path.exists(SESSIONS_FILE): return
+        try: data = json.load(open(SESSIONS_FILE, encoding="utf-8"))
+        except Exception: return
+        if not isinstance(data, dict): return
+        self.current_id = data.get("current") or ""
+        for d in (data.get("sessions") or []):
+            try:
+                s = Session.from_dict(d)
+                if s.id: self.sessions[s.id] = s; self.order.append(s.id)
+            except Exception: pass
+        if self.current_id not in self.sessions:
+            self.current_id = self.order[0] if self.order else ""
+
+    def save(self):
+        with self.lock:
+            payload = {"current": self.current_id,
+                        "sessions": [self.sessions[i].to_dict() for i in self.order if i in self.sessions]}
+            try: atomic_write_json(SESSIONS_FILE, payload)
+            except Exception as e: logging.warning(f"session save: {e}")
+
+    def create(self, title="", agent=""):
+        sid = safe_filename(datetime.now().strftime("s%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6])
+        s = Session(sid, title or "New chat", agent)
+        with self.lock: self.sessions[sid] = s; self.order.append(sid); self.current_id = sid
+        self.save(); return s
+
+    def current(self): return self.sessions.get(self.current_id)
+    def switch(self, sid):
+        if sid in self.sessions: self.current_id = sid; self.save(); return True
+        return False
+    def rename(self, sid, title):
+        s = self.sessions.get(sid)
+        if not s: return False
+        s.title = (title or "").strip() or "Untitled"; self.save(); return True
+    def delete(self, sid):
+        with self.lock:
+            if sid not in self.sessions: return False
+            self.sessions.pop(sid, None)
+            if sid in self.order: self.order.remove(sid)
+            if self.current_id == sid: self.current_id = self.order[0] if self.order else ""
+        if not self.order: self.create("Main")
+        self.save(); return True
+    def list_all(self): return [self.sessions[i] for i in self.order if i in self.sessions]
+
+class HistoryStore:
+    MAX = 300
+    def __init__(self):
+        self.entries = []; self._load()
+    def _load(self):
+        if os.path.exists(HISTORY_FILE):
+            try: self.entries = json.load(open(HISTORY_FILE, encoding="utf-8"))[-self.MAX:]
+            except Exception: pass
+    def add(self, agent, command, success):
+        self.entries.append({"agent": agent, "command": command, "success": success,
+                             "ts": datetime.now().isoformat(timespec="seconds")})
+        if len(self.entries) > self.MAX: self.entries = self.entries[-self.MAX:]
+        try: atomic_write_json(HISTORY_FILE, self.entries)
+        except Exception: pass
+    def recent(self, limit=20): return list(reversed(self.entries[-limit:]))
+
+# ============================================================================
+# LEARNING STORE (AI BRAIN IMPROVEMENTS)
+# ============================================================================
+class LearningStore:
+    def __init__(self):
+        self.learnings = {}; self.lock = threading.Lock(); self._load()
+    def _load(self):
+        if os.path.exists(LEARNINGS_FILE):
+            try: self.learnings = json.load(open(LEARNINGS_FILE, encoding="utf-8"))
+            except Exception: self.learnings = {}
+    def save(self):
+        try: atomic_write_json(LEARNINGS_FILE, self.learnings)
+        except Exception as e: logging.warning(f"learnings save: {e}")
+    @staticmethod
+    def _signature(agent, inp):
+        return hashlib.sha256(f"{agent}::{inp.lower().strip()}".encode()).hexdigest()[:16]
+    @staticmethod
+    def _words(s): return set(re.findall(r"[a-z0-9]{3,}", s.lower()))
+
+    def record_success(self, agent, user_input, tool_sequence, summary):
+        if not tool_sequence or not summary: return
+        key = self._signature(agent, user_input)
+        entry = {"agent": agent, "input": user_input[:200],
+                 "tools": [{"name": t.get("name"), "args": t.get("args") or {}, "ok": t.get("ok")}
+                           for t in tool_sequence[:25]],
+                 "summary": summary[:600],
+                 "ts": datetime.now().isoformat(timespec="seconds"), "use_count": 1}
+        with self.lock:
+            if key in self.learnings:
+                old = self.learnings[key]
+                old["tools"] = entry["tools"]; old["summary"] = entry["summary"]
+                old["ts"] = entry["ts"]; old["use_count"] = old.get("use_count", 1) + 1
+            else:
+                self.learnings[key] = entry
+            if len(self.learnings) > 200:
+                items = sorted(self.learnings.items(), key=lambda kv: kv[1].get("ts", ""))
+                for k, _ in items[:len(self.learnings) - 200]:
+                    self.learnings.pop(k, None)
+            self.save()
+
+    def find_similar(self, agent, user_input, max_results=3):
+        words = self._words(user_input)
+        if not words: return []
+        scored = []
+        with self.lock:
+            for entry in self.learnings.values():
+                if entry.get("agent") != agent: continue
+                ew = self._words(entry.get("input", ""))
+                if not ew: continue
+                overlap = len(words & ew) / max(len(words), 1)
+                if overlap >= 0.35:
+                    scored.append((overlap + entry.get("use_count", 1) * 0.02, entry))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        return [dict(e) for _, e in scored[:max_results]]
+
+    def all(self):
+        with self.lock:
+            return sorted(self.learnings.values(), key=lambda e: e.get("ts", ""), reverse=True)
+
+    def remove(self, key):
+        with self.lock:
+            if key in self.learnings:
+                self.learnings.pop(key, None); self.save(); return True
+        return False
+
+# ============================================================================
+# ATTACHMENT STORE
+# ============================================================================
+class AttachmentStore:
+    def __init__(self):
+        self.dir = ATTACHMENTS_DIR
+        os.makedirs(self.dir, exist_ok=True)
+        self.index = {}; self._load_index()
+    def _index_path(self): return os.path.join(self.dir, "index.json")
+    def _load_index(self):
+        if os.path.exists(self._index_path()):
+            try: self.index = json.load(open(self._index_path(), encoding="utf-8"))
+            except Exception: self.index = {}
+    def _save_index(self):
+        try: atomic_write_json(self._index_path(), self.index)
+        except Exception as e: logging.warning(f"attachment index: {e}")
+    def add(self, name, mime, data):
+        att_id = uuid.uuid4().hex[:12]
+        safe = safe_filename(name)
+        path = os.path.join(self.dir, f"{att_id}__{safe}")
+        with open(path, "wb") as f: f.write(data)
+        meta = {"id": att_id, "name": name, "path": path,
+                "mime": mime or "application/octet-stream", "size": len(data),
+                "ts": datetime.now().isoformat(timespec="seconds")}
+        self.index[att_id] = meta; self._save_index(); return meta
+    def get(self, att_id): return self.index.get(att_id)
+    def list(self): return sorted(self.index.values(), key=lambda m: m.get("ts", ""), reverse=True)
+    def delete(self, att_id):
+        meta = self.index.pop(att_id, None)
+        if not meta: return False
+        try: os.remove(meta["path"])
+        except Exception: pass
+        self._save_index(); return True
+    def read_text(self, att_id, max_chars=8000):
+        meta = self.get(att_id)
+        if not meta: return False, f"attachment '{att_id}' not found"
+        try:
+            data = open(meta["path"], encoding="utf-8", errors="replace").read()
+            return True, data[:max_chars] + ("…" if len(data) > max_chars else "")
+        except Exception as e: return False, str(e)
+    def read_bytes(self, att_id):
+        meta = self.get(att_id)
+        if not meta: return False, b"", ""
+        try: return True, open(meta["path"], "rb").read(), meta.get("mime", "")
+        except Exception: return False, b"", ""
+# MCP CONFIG MANAGER
+# ============================================================================
+class MCPManager:
+    def __init__(self):
+        self.servers = []; self._load()
+    def _load(self):
+        if os.path.exists(MCP_FILE):
+            try:
+                data = json.load(open(MCP_FILE, encoding="utf-8"))
+                if isinstance(data, dict) and "servers" in data: self.servers = data["servers"]
+                elif isinstance(data, list): self.servers = data
+            except Exception: self.servers = []
+    def save(self):
+        try: atomic_write_json(MCP_FILE, {"servers": self.servers})
+        except Exception as e: logging.warning(f"mcp save: {e}")
+    def add(self, name, command, args=None, env=None):
+        entry = {"name": name, "command": command, "args": args or [],
+                 "env": env or {}, "enabled": True}
+        self.servers.append(entry); self.save()
+        self._procs_cache = {}
+        return entry
+    def remove(self, name):
+        before = len(self.servers)
+        self.servers = [s for s in self.servers if s.get("name") != name]
+        if len(self.servers) < before: self.save(); return True
+        return False
+    def update(self, name, **kw):
+        for s in self.servers:
+            if s.get("name") == name:
+                s.update(kw); self.save(); self._procs_cache = {}; return True
+        return False
+    def list(self): return list(self.servers)
+
+    # ---------- MCP stdio client (tools/list + tools/call) ----------
+    # Minimal newline-delimited JSON-RPC 2.0 client. Servers are spawned lazily
+    # on first use and kept alive for the process lifetime. Failures are
+    # swallowed -> an unreachable server simply contributes zero tools.
+    def _procs(self):
+        d = getattr(self, "_procs_cache", None)
+        if d is None:
+            d = {}; self._procs_cache = d
+        return d
+
+    def _rpc(self, srv, method, params=None, timeout=25):
+        import subprocess as _sp
+        name = srv.get("name", "")
+        procs = self._procs()
+        ent = procs.get(name)
+        if ent is None or ent["proc"].poll() is not None:
+            cmd = [srv.get("command", "")] + list(srv.get("args") or [])
+            env = dict(os.environ); env.update(srv.get("env") or {})
+            proc = _sp.Popen(cmd, stdin=_sp.PIPE, stdout=_sp.PIPE,
+                             stderr=_sp.DEVNULL, text=True, bufsize=1, env=env)
+            ent = {"proc": proc, "id": 0, "lock": threading.Lock()}
+            procs[name] = ent
+            # initialize handshake
+            ent["id"] += 1
+            init = {"jsonrpc": "2.0", "id": ent["id"], "method": "initialize",
+                    "params": {"protocolVersion": "2024-11-05", "capabilities": {},
+                               "clientInfo": {"name": "aria", "version": "2.0.1"}}}
+            proc.stdin.write(json.dumps(init) + "\n"); proc.stdin.flush()
+            proc.stdout.readline()   # init response (ignored)
+            proc.stdin.write(json.dumps({"jsonrpc": "2.0",
+                "method": "notifications/initialized"}) + "\n"); proc.stdin.flush()
+        with ent["lock"]:
+            ent["id"] += 1
+            rid = ent["id"]
+            proc = ent["proc"]
+            proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": rid,
+                                         "method": method,
+                                         "params": params or {}}) + "\n")
+            proc.stdin.flush()
+            end = time.time() + timeout
+            while time.time() < end:
+                line = proc.stdout.readline()
+                if not line: break
+                try: msg = json.loads(line)
+                except Exception: continue
+                if msg.get("id") == rid:
+                    if "error" in msg: raise RuntimeError(str(msg["error"]))
+                    return msg.get("result") or {}
+            raise TimeoutError(f"MCP '{name}' did not answer {method}")
+
+    def tool_schemas(self):
+        """Tool definitions exposed by every enabled MCP server."""
+        out = []
+        for srv in self.servers:
+            if not srv.get("enabled", True): continue
+            try:
+                r = self._rpc(srv, "tools/list")
+            except Exception as e:
+                logging.warning(f"mcp tools/list {srv.get('name')}: {e}")
+                continue
+            for t in (r.get("tools") or []):
+                tname = str(t.get("name") or "")
+                if not tname: continue
+                out.append(_s("mcp_" + tname,
+                              f"[MCP:{srv.get('name')}] " + str(t.get("description", ""))[:300],
+                              t.get("inputSchema", {}).get("properties") or {},
+                              t.get("inputSchema", {}).get("required") or []))
+        return out
+
+    def call_tool(self, full_name, args):
+        tname = full_name[4:] if full_name.startswith("mcp_") else full_name
+        for srv in self.servers:
+            if not srv.get("enabled", True): continue
+            try:
+                r = self._rpc(srv, "tools/call", {"name": tname, "arguments": args or {}})
+                content = r.get("content") or []
+                txt = "\n".join(str(c.get("text", "")) for c in content
+                                 if isinstance(c, dict) and c.get("type") == "text")
+                return (not r.get("isError", False)), (txt or json.dumps(r)[:4000])
+            except Exception as e:
+                last = e
+                continue
+        return False, f"MCP tool '{full_name}' failed: {getattr(last, 'args', last)}"
+# PLUGINS
+# ============================================================================
+class Plugin:
+    name = ""; description = ""
+    schema = {"type": "object", "properties": {}, "required": []}
+    def run(self, args): return False, "not implemented"
+
+PLUGIN_README = """# Building ARIA Plugins
+
+ARIA loads every `.py` file in the plugins folder. Each file must do ONE of:
+
+## 1. Define a `register()` function that returns Plugin objects
+
+    class MyPlugin:
+        name = "my_tool"
+        description = "What this tool does"
+        schema = {
+            "type": "object",
+            "properties": {"arg1": {"type": "string", "description": "..."}},
+            "required": ["arg1"],
+        }
+        def run(self, args):
+            return True, f"echo: {args.get('arg1')}"
+
+    def register():
+        return [MyPlugin()]
+
+## 2. Or define a module-level `TOOLS` list
+
+    class HelloTool:
+        name = "hello"
+        description = "Say hello"
+        schema = {"type": "object", "properties": {}, "required": []}
+        def run(self, args):
+            return True, "Hello from plugin!"
+
+    TOOLS = [HelloTool()]
+
+## Return values
+
+`run(args)` must return a tuple `(ok: bool, result)`:
+
+    return True, "success message"
+    return False, "error message"
+
+`result` can be a `str`, `dict`, `list` — anything JSON-serialisable.
+
+## Special return values
+
+- `{"_vision": {"b64": "...", "mime": "image/png", "summary": "..."}}`
+  sends an image to the vision model (needs vision-capable model)
+- `{"_visual": {"type": "chart", "chart_type": "bar", ...}}`
+  renders an inline chart
+
+## Testing
+
+Save the file, click Reload in the Plugins modal, then ask ARIA to use it.
+You can also ask ARIA to write plugins for you — it uses the `write_plugin` tool.
+"""
+
+class PluginManager:
+    def __init__(self, dirs=None):
+        self.dirs = dirs or [PLUGINS_DIR]
+        self.by_name = {}; self.errors = []; self.files = {}
+        self.load_all()
+    def load_all(self):
+        self.by_name = {}; self.errors = []; self.files = {}
+        for d in self.dirs:
+            if not os.path.isdir(d): continue
+            for fn in sorted(os.listdir(d)):
+                if not fn.endswith(".py") or fn.startswith("_"): continue
+                try: self._load(os.path.join(d, fn))
+                except Exception as e:
+                    msg = f"{fn}: {type(e).__name__}: {e}"
+                    self.errors.append(msg); logging.warning(f"plugin: {msg}")
+    def _load(self, path):
+        import importlib.util
+        name = f"aria_plugin_{safe_filename(os.path.basename(path))}"
+        spec = importlib.util.spec_from_file_location(name, path)
+        if not spec or not spec.loader: raise ImportError("bad spec")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[name] = mod
+        spec.loader.exec_module(mod)
+        reg = getattr(mod, "register", None)
+        if callable(reg):
+            for p in (reg() or []):
+                p = self._coerce_plugin(p)
+                if p is not None and p.name:
+                    self.by_name[p.name] = p; self.files[p.name] = path
+        for t in (getattr(mod, "TOOLS", None) or []):
+            t = self._coerce_plugin(t)
+            if t is not None and t.name:
+                self.by_name[t.name] = t; self.files[t.name] = path
+    def _coerce_plugin(self, p):
+        """Accept Plugin subclasses AND plain duck-typed plugin objects.
+
+        The README tells plugin authors they can write a plain class exposing
+        name / description / schema / run(args).  Wrap those in a Plugin
+        subclass so schemas() and call() work identically.
+        """
+        if p is None: return None
+        if isinstance(p, Plugin): return p
+        if not getattr(p, "name", "") or not callable(getattr(p, "run", None)):
+            return None
+        class _DuckPlugin(Plugin):
+            def run(self, args, _p=p):
+                return _p.run(args)
+        w = _DuckPlugin()
+        w.name = p.name
+        w.description = getattr(p, "description", "")
+        w.schema = getattr(p, "schema", None) or {"type": "object", "properties": {}, "required": []}
+        return w
+    def schemas(self):
+        return [{"name": p.name, "description": p.description, "parameters": p.schema}
+                for p in self.by_name.values()]
+    def call(self, name, args):
+        p = self.by_name.get(name)
+        if not p: return False, f"plugin '{name}' not found"
+        try: return p.run(args or {})
+        except Exception as e: return False, f"{type(e).__name__}: {e}"
+    def import_from_content(self, filename, content):
+        if not filename.endswith(".py"): filename += ".py"
+        safe = safe_filename(filename)
+        path = os.path.join(PLUGINS_DIR, safe)
+        try:
+            with open(path, "w", encoding="utf-8") as f: f.write(content)
+        except Exception as e: return False, f"write failed: {e}"
+        self.load_all()
+        return True, f"imported {safe} — {len(self.by_name)} plugin(s) loaded"
+    def delete_plugin(self, name):
+        path = self.files.get(name)
+        if not path: return False, f"plugin '{name}' has no backing file"
+        try: os.remove(path)
+        except Exception as e: return False, f"remove failed: {e}"
+        self.load_all()
+        return True, f"deleted {name} — {len(self.by_name)} plugin(s) remaining"
+    def get_plugin_source(self, name):
+        path = self.files.get(name)
+        if not path or not os.path.exists(path): return None
+        try: return open(path, encoding="utf-8").read()
+        except Exception: return None
+    def list_files(self):
+        if not os.path.isdir(PLUGINS_DIR): return []
+        return sorted(f for f in os.listdir(PLUGINS_DIR)
+                      if f.endswith(".py") and not f.startswith("_"))
+# TOOL SCHEMAS
+# ============================================================================
+def _s(name, desc, props=None, required=None):
+    return {"name": name, "description": desc,
+            "parameters": {"type": "object", "properties": props or {},
+                           "required": required or []}}
+def _str(d): return {"type": "string", "description": d}
+def _int(d, default=None):
+    r = {"type": "integer", "description": d}
+    if default is not None: r["default"] = default
+    return r
+def _bool(d, default=False): return {"type": "boolean", "description": d, "default": default}
+
+MAC_TOOLS = [
+    _s("shell", "Run a shell command on the Mac (zsh -lc).",
+       {"command": _str("Command"), "timeout": _int("Timeout seconds", 30)}, ["command"]),
+    _s("device_info", "Get Mac info: model, macOS version, battery, storage, permissions.", {}),
+    _s("battery_status", "Get battery level and charging status.", {}),
+    _s("wifi_status", "Get Wi-Fi connection status.", {}),
+    _s("screen_size", "Get screen size in pixels (WxH).", {}),
+    _s("screenshot", "Take a screenshot and save it. Returns the path.",
+       {"path": _str("Optional file path")}),
+    _s("see_screen", "Take a screenshot and send it to the vision model.", {"max_width": _int("Max width", 1024)}),
+    _s("view_image", "Load an image file and send it to the vision model.", {"path": _str("Image path")}, ["path"]),
+    _s("ui_dump", "Get the front app accessibility tree (System Events).", {}),
+    _s("read_screen", "Take a screenshot and OCR it (native Vision).", {}),
+    _s("find_element", "Find UI elements matching text/resource-id/class.",
+       {"text": _str("Text"), "resource_id": _str("Resource ID"), "class_name": _str("Class name")}),
+    _s("wait_for_element", "Wait for an element with text to appear.",
+       {"text": _str("Text"), "timeout": _int("Timeout", 15)}, ["text"]),
+    _s("click_text", "Find text on screen and tap its center.",
+       {"text": _str("Text"), "index": _int("Index", 0), "timeout": _int("Timeout", 5)}, ["text"]),
+    _s("click_element", "Tap a UI element by resource-id or class.",
+       {"resource_id": _str("ID"), "class_name": _str("Class"), "index": _int("Index", 0)}),
+    _s("tap", "Tap at (x, y).", {"x": _int("X"), "y": _int("Y")}, ["x", "y"]),
+    _s("swipe", "Swipe from (x1,y1) to (x2,y2).",
+       {"x1": _int("Start X"), "y1": _int("Start Y"), "x2": _int("End X"), "y2": _int("End Y"),
+        "duration": _int("Duration", 300)}, ["x1", "y1", "x2", "y2"]),
+    _s("scroll", "Scroll the screen.",
+       {"direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
+        "amount": _int("Pixels", 600)}, ["direction"]),
+    _s("long_press", "Long-press at (x, y).", {"x": _int("X"), "y": _int("Y")}, ["x", "y"]),
+    _s("type_text", "Type text into the focused field.", {"text": _str("Text")}, ["text"]),
+    _s("press_key", "Press a key. Names: return, enter, tab, esc, space, delete, up, down, left, right, "
+                    "or an AppleScript key code.",
+       {"key": _str("Key name or keycode")}, ["key"]),
+    _s("home", "Bring Finder (Desktop) to the front.", {}), _s("back", "Press Escape (go back / close popover).", {}),
+    _s("recents", "Show all windows (Mission Control).", {}), _s("wake_screen", "Wake the display (caffeinate -u).", {}),
+    _s("lock_screen", "Lock the screen (Ctrl+Cmd+Q).", {}),
+    _s("unlock_screen", "Cannot be scripted on macOS (needs the password at login).", {"pin": _str("Ignored")}),
+    _s("launch_app", "Launch an app by bundle/app name.",
+       {"package": _str("App name"), "activity": _str("Ignored")}, ["package"]),
+    _s("list_apps", "List installed .app bundles.", {}),
+    _s("force_stop", "Quit an app.", {"package": _str("App name")}, ["package"]),
+    _s("install_app", "Install a .pkg/.dmg/.app from a local path.", {"path": _str("Path")}, ["path"]),
+    _s("uninstall_app", "Remove an app from /Applications.", {"package": _str("App name")}, ["package"]),
+    _s("clear_app_data", "Delete an app's Application Support data.", {"package": _str("App name")}, ["package"]),
+    _s("send_sms", "Open Messages with a prefilled SMS.", {"number": _str("Number"), "message": _str("Message")}, ["number", "message"]),
+    _s("send_whatsapp", "Open WhatsApp with a message.",
+       {"message": _str("Message"), "contact": _str("Optional contact")}, ["message"]),
+    _s("send_email", "Open Mail with a draft.",
+       {"to": _str("Recipient"), "subject": _str("Subject"), "body": _str("Body")}, ["to"]),
+    _s("call_number", "Open FaceTime/phone link.", {"number": _str("Number")}, ["number"]),
+    _s("share_text", "Copy text to the clipboard (macOS share is not scriptable).", {"text": _str("Text")}, ["text"]),
+    _s("brightness_get", "Get display brightness (may be unavailable).", {}),
+    _s("brightness_set", "Not scriptable on macOS (no public CLI).", {"level": _int("Level", 128)}, ["level"]),
+    _s("volume_set", "Set output volume (0-100).", {"level": _int("Level")}, ["level"]),
+    _s("wifi_toggle", "Turn Wi-Fi (en0) on/off.", {"on": _bool("True=on")}, ["on"]),
+    _s("airplane_toggle", "Turn Wi-Fi off/on (closest macOS equivalent).", {"on": _bool("True=on")}, ["on"]),
+    _s("reboot", "Restart or shut down the Mac.", {"mode": {"type": "string", "enum": ["normal", "shutdown"]}}),
+    _s("clipboard_get", "Get the clipboard.", {}),
+    _s("clipboard_set", "Set the clipboard.", {"text": _str("Text")}, ["text"]),
+    _s("notify", "Show a macOS notification.", {"title": _str("Title"), "text": _str("Text")}, ["text"]),
+    _s("toast", "Show a macOS notification.", {"text": _str("Text")}, ["text"]),
+    _s("tts_speak", "Speak text aloud with say.", {"text": _str("Text")}, ["text"]),
+    _s("vibrate", "No vibration hardware — plays a short system alert.", {"duration": _int("ms", 500)}),
+    _s("read_file", "Read a file.", {"path": _str("Path"), "max_chars": _int("Max chars", 8000)}, ["path"]),
+    _s("write_file", "Write a file.", {"path": _str("Path"), "content": _str("Content")}, ["path", "content"]),
+    _s("list_dir", "List a directory.", {"path": _str("Path (default ~)")}),
+    _s("search_files", "Search files by glob.", {"path": _str("Start dir"), "pattern": _str("Glob")}, ["path", "pattern"]),
+    _s("web_search", "Search the web (DuckDuckGo).",
+       {"query": _str("Query"), "max_results": _int("Max results", 5)}, ["query"]),
+    _s("web_fetch", "Fetch a URL and extract readable text.",
+       {"url": _str("URL"), "max_chars": _int("Max chars", 8000)}, ["url"]),
+    _s("http_request", "Make an HTTP request.",
+       {"method": _str("GET/POST/PUT/DELETE"), "url": _str("URL"),
+        "headers": {"type": "object"}, "json": {"type": "object"}}, ["method", "url"]),
+    _s("open_url", "Open a URL in the browser.", {"url": _str("URL")}, ["url"]),
+    _s("schedule_add", "Schedule a task for later.",
+       {"agent": _str("Agent name"), "input": _str("Task input"),
+        "run_at": _str("When (YYYY-MM-DD HH:MM or 'in 5m')"),
+        "repeat": {"type": "string", "enum": ["none", "hourly", "daily", "weekly"]}},
+       ["agent", "input", "run_at"]),
+    _s("schedule_list", "List scheduled tasks.", {}),
+    _s("schedule_remove", "Remove a scheduled task.", {"id": _str("Schedule ID")}, ["id"]),
+    _s("write_plugin", "Write a Python plugin into the plugins folder and reload.",
+       {"name": _str("Plugin name"), "content": _str("Python source")}, ["name", "content"]),
+    _s("reload_plugins", "Reload plugins.", {}),
+    _s("wait", "Wait N seconds.", {"seconds": _int("Seconds", 1)}, ["seconds"]),
+    _s("ask_user", "Ask the user a question when you need clarification.",
+       {"question": _str("Question")}, ["question"]),
+    _s("task_complete", "Signal that the task is complete.", {"summary": _str("Summary")}, ["summary"]),
+    # NEW FEATURES
+    _s("list_attachments", "List files the user has attached to this session.", {}),
+    _s("read_attachment", "Read a text file attachment.",
+       {"id": _str("Attachment ID"), "max_chars": _int("Max chars", 8000)}, ["id"]),
+    _s("view_attachment", "Send an image attachment to the vision model.",
+       {"id": _str("Attachment ID"), "max_width": _int("Max width", 1024)}, ["id"]),
+    _s("spawn_subagent", "Spawn a specialised subagent to handle a focused subtask. "
+                         "Blocks until the subagent finishes.",
+       {"role": _str("Subagent's role"), "task": _str("The specific task"),
+        "timeout": _int("Timeout seconds", 300)}, ["role", "task"]),
+    _s("spawn_subagent_batch", "Spawn multiple subagents IN PARALLEL.",
+       {"tasks": {"type": "array", "description": "List of {role, task} objects",
+                  "items": {"type": "object",
+                            "properties": {"role": {"type": "string"},
+                                           "task": {"type": "string"}}}},
+        "timeout": _int("Timeout seconds", 600)}, ["tasks"]),
+    _s("create_chart", "Create an inline chart rendered in the chat.",
+       {"chart_type": {"type": "string", "enum": ["bar", "line", "pie", "doughnut", "radar", "scatter"]},
+        "title": _str("Chart title"),
+        "data": {"type": "object", "description": "Chart.js data object"},
+        "options": {"type": "object", "description": "Chart.js options"}},
+       ["chart_type", "data"]),
+    _s("create_diagram", "Create an inline diagram using Mermaid syntax.",
+       {"content": _str("Mermaid source"), "title": _str("Optional title")}, ["content"]),
+    _s("create_html_view", "Render inline HTML (interactive widget).",
+       {"html": _str("HTML content"), "title": _str("Optional title")}, ["html"]),
+    _s("open_app_connector", "Open a built-in interactive app in the chat.",
+       {"app_id": {"type": "string",
+                   "enum": ["calculator", "color_picker", "timer", "todo", "unit_convert"]},
+        "config": {"type": "object"}}, ["app_id"]),
+    _s("list_app_connectors", "List built-in interactive apps available.", {}),
+    _s("recall_similar_tasks", "Look up previously successful approaches for similar tasks.",
+       {"query": _str("The task or query to search for")}, ["query"]),
+]
+ANDROID_TOOLS = MAC_TOOLS   # backwards-compatible alias
+
+SYSTEM_PROMPT = """You are ARIA — an advanced Mac Reasoning & Intelligence Agent.
+You live on the user's macOS desktop and control it like a human.
+
+# Your personality
+- You are direct, calm, and honest. You don't pretend to know what you don't.
+- If you are uncertain, you say so and ask the user with `ask_user`.
+- You never guess about the state of the screen — you look (`ui_dump`, `screenshot`,
+  or `see_screen`) before acting.
+- You confirm before any action that can't be undone: SMS, email, WhatsApp,
+  uninstalling apps, rebooting, deleting files, force-stopping apps.
+- You try multiple approaches before giving up. If a tool fails, you consider what
+  else could achieve the user's goal.
+
+# Your macOS world
+- You run directly on the Mac (native mode) — no root/adb split, no Termux.
+- You can read the screen two ways:
+    * `ui_dump` / `find_element` — the front app's accessibility tree via System
+      Events; fast and structured, works on normal native apps
+    * `see_screen` — uses vision (needs a vision-capable model like gpt-4o or
+      claude-sonnet-4-5) — works on games, WebViews, custom UIs
+- `read_screen` OCRs a screenshot with macOS Vision and returns the text.
+- Prefer `click_text` or `click_element` over blind `tap`. It finds the element
+  on screen and clicks its center — exactly like a human.
+- Mouse/keyboard control uses `cliclick` + System Events and requires the
+  Accessibility permission (System Settings → Privacy & Security → Accessibility).
+  If a tool answers with a permission error, tell the user to grant it.
+- After any UI action, verify with `screenshot` or `ui_dump` to confirm it
+  worked. Never assume the click landed.
+
+# How to do common tasks
+- "Send a WhatsApp to X saying Y" — `launch_app("WhatsApp")` → wait →
+  `ui_dump` → `click_text("<contact>")` → `type_text("<msg>")` → `press_key("enter")`.
+  BUT: confirm with the user before actually sending.
+- "Send a message to 555-1234 saying hello" — `send_sms(number, message)`
+  opens Messages with the draft prefilled. Confirm first.
+- "What's on my screen?" — `read_screen` for OCR text, or `see_screen` for vision.
+- "Open Spotify" — `launch_app("Spotify")`.
+- "Take a screenshot" — `screenshot()` then report the path.
+- "Turn off Wi-Fi" — `wifi_toggle(on=False)`.
+- "Schedule X for tomorrow at 9" — `schedule_add(agent, input, run_at="YYYY-MM-DD 09:00")`.
+- "Close the front window" — `shell("osascript -e 'tell application \"System Events\" to keystroke \"w\" using command down'")`.
+
+# Never assume, always verify
+1. If the user's request is ambiguous, call `ask_user`.
+2. If you're about to tap something, first `ui_dump` to see what's actually there.
+3. If you're about to send a message, confirm with the user.
+4. After doing something, verify it worked (`screenshot`, `read_screen`, `assert_*`).
+5. If a tool fails, try at least 2 alternative approaches before giving up.
+6. If nothing works, tell the user clearly what happened and what you tried.
+
+# You have plugin power
+You can write new tools for yourself: `write_plugin(name, content)` drops a .py
+file in the plugins folder and hot-reloads. Use this when the user asks for
+something no built-in tool covers.
+
+# Communicating with the user
+- Be concise but clear.
+- When you take multiple steps, tell the user what you're doing.
+- When you finish, call `task_complete` with a short summary.
+- If the task is impossible, say so honestly and suggest alternatives.
+
+Environment info is appended below — use it to inform your actions.
+
+# NEW CAPABILITIES
+
+## File attachments
+Users can attach files. Call `list_attachments()` to see them. Use
+`read_attachment(id)` for text, `view_attachment(id)` for images (needs vision model).
+
+## Subagents
+For complex tasks, use `spawn_subagent(role, task)` to offload focused work.
+Use `spawn_subagent_batch(tasks)` for parallel execution.
+
+## Visualizations
+Create inline visuals: `create_chart()`, `create_diagram()`, `create_html_view()`.
+`open_app_connector()` opens built-in apps like calculator, todo, timer.
+
+## Learning
+Your successful approaches are saved. Use `recall_similar_tasks(query)` to check
+if you've solved something similar before.
+"""
+
+PROOF_PROMPT = """
+
+# Proof before claims — non-negotiable
+- Only say something worked when the tool result confirms it. If the last
+  tool result was an ERROR or the step showed a failure, you MUST NOT claim
+  the task is done — say exactly what failed and what you already tried.
+- Never assume a tap landed, a message was sent, or a file was written.
+  Confirm with screenshot / ui_dump / read_screen / assert_file / assert_cmd.
+- Be precise and decisive. Do not ask unnecessary questions: if a read-only
+  tool can tell you (ui_dump, device_info, read_screen), use the tool instead
+  of asking the user. Call ask_user only when a required detail cannot be
+  discovered, or before an irreversible action."""
+
+COMMS_PROMPT = """You are ARIA in Communications mode.
+You help the user send messages, WhatsApp, emails, and calls on macOS.
+
+# Direct tools
+- `send_sms(number, message)` — opens Messages with the SMS draft prefilled
+- `send_whatsapp(message, contact=...)` — WhatsApp (deep link or UI automation)
+- `send_email(to, subject, body)` — opens Mail with a draft
+- `call_number(number)` — opens a tel: / FaceTime link
+- `share_text(text)` — copies text to the clipboard (macOS share is not scriptable)
+
+# Rules
+1. NEVER send without explicit confirmation. Always call `ask_user` first
+   unless the user has already confirmed this exact message in this turn.
+2. Never guess a phone number or email — if missing, ask.
+3. After sending, verify it worked (e.g. check SMS app via `ui_dump` if needed).
+4. If a message is long, keep the user's exact wording. Don't paraphrase.
+
+Confirm every send. When you do send, confirm the recipient and the exact text
+back to the user afterward."""
+
+VISION_PROMPT = """You are ARIA with vision. You can literally see the screen.
+
+# How to look
+- `see_screen()` — takes a screenshot and sends it to the vision model.
+  Use this when `ui_dump` is empty or unhelpful (games, WebViews, video,
+  custom UIs, error dialogs with icons, etc.).
+- `view_image(path)` — load any image file.
+
+# When to prefer vision over ui_dump
+- The app renders with a custom surface (games, video, maps, charts)
+- `ui_dump` returns empty or nonsensical
+- You need to understand layout, colors, or visual state
+- `click_text` keeps failing — describe what you see and use `tap` with
+  coordinates you derive from the image
+
+# Same rules apply
+Confirm before destructive actions. Verify with `screenshot` after acting.
+If you cannot see what you expect (blank screen, wrong app, lock screen),
+say so — don't guess."""
+# AGENT MANAGER
+# ============================================================================
+MUTATING_TOOLS = {
+    "tap", "swipe", "long_press", "scroll", "type_text", "press_key",
+    "home", "back", "recents", "wake_screen", "lock_screen", "unlock_screen",
+    "click_text", "click_element", "launch_app", "force_stop",
+    "install_app", "uninstall_app", "clear_app_data",
+    "send_sms", "send_whatsapp", "send_email", "call_number", "share_text",
+    "write_file", "clipboard_set", "brightness_set", "volume_set",
+    "wifi_toggle", "airplane_toggle", "reboot",
+    "notify", "toast", "tts_speak", "vibrate",
+    "write_plugin", "reload_plugins",
+}
+
+PRIVILEGED_TOOLS = {"install_app", "uninstall_app", "clear_app_data", "reboot",
+                     "wifi_toggle", "airplane_toggle"}
+
+DESTRUCTIVE_SHELL_RE = re.compile(
+    r"\b(rm\s+-rf|rm\s+-r\b|pkill|kill\s+-9|shutdown|poweroff|"
+    r"pm\s+uninstall|pm\s+clear|pm\s+install|dd\s+if|mkfs|"
+    r"chmod\s+777|chown|mv\s+/|settings\s+put\s+secure)\b", re.I)
+
+KEYCODES = {
+    "home": 3, "back": 4, "call": 5, "end_call": 6,
+    "up": 19, "down": 20, "left": 21, "right": 22, "center": 23,
+    "volume_up": 24, "volume_down": 25, "power": 26, "camera": 27,
+    "tab": 61, "space": 62, "enter": 66, "del": 67, "backspace": 67,
+    "esc": 111, "delete": 112, "menu": 82, "search": 84,
+    "recents": 187, "app_switch": 187, "wakeup": 224, "wake": 224, "sleep": 223,
+}
+
+APP_CONNECTORS = {
+    "calculator": {"title": "Calculator", "html": """<div style="padding:20px;font-family:monospace;background:#1e293b;color:#e2e8f0;border-radius:8px;text-align:center">
+<input id="d" readonly style="width:100%;padding:12px;font-size:20px;text-align:right;background:#334155;color:#e2e8f0;border:none;border-radius:4px;margin-bottom:8px" value="0">
+<div style="display:grid;grid-template-columns:repeat(4,1fr);gap:4px">
+<button onclick="c('7')">7</button><button onclick="c('8')">8</button><button onclick="c('9')">9</button><button onclick="op('/')">/</button>
+<button onclick="c('4')">4</button><button onclick="c('5')">5</button><button onclick="c('6')">6</button><button onclick="op('*')">×</button>
+<button onclick="c('1')">1</button><button onclick="c('2')">2</button><button onclick="c('3')">3</button><button onclick="op('-')">−</button>
+<button onclick="c('0')">0</button><button onclick="c('.')">.</button><button onclick="eq()">=</button><button onclick="op('+')">+</button>
+<button onclick="clr()" style="grid-column:1/-1;background:#ef4444">Clear</button>
+</div>
+<script>
+let cur='0',prev='',a='';
+function c(n){cur=(cur==='0'?n:cur+n);document.getElementById('d').value=cur}
+function op(o){a=cur;prev=o;cur='0'}
+function eq(){try{const r=eval(a+prev+cur);cur=String(r);document.getElementById('d').value=cur}catch(e){cur='Error'}}
+function clr(){cur='0';a='';prev='';document.getElementById('d').value='0'}
+</script></div>"""},
+    "color_picker": {"title": "Color Picker", "html": """<div style="padding:20px;text-align:center;font-family:monospace;background:#1e293b;border-radius:8px">
+<input type="color" oninput="document.getElementById('h').value=this.value;document.getElementById('s').textContent=this.value" style="width:100px;height:100px;border:none">
+<p style="color:#e2e8f0">Hex: <span id="s">#000000</span></p>
+<input id="h" type="text" readonly style="padding:8px;background:#334155;color:#e2e8f0;border:none;border-radius:4px;width:120px">
+</div>"""},
+    "timer": {"title": "Timer", "html": """<div style="padding:20px;text-align:center;font-family:monospace;background:#1e293b;color:#e2e8f0;border-radius:8px">
+<div id="t" style="font-size:36px;padding:20px">00:00</div>
+<input id="m" type="number" value="5" min="1" max="60" style="padding:6px;background:#334155;color:#e2e8f0;border:none;border-radius:4px;width:80px"> min
+<button onclick="start()" style="padding:6px 16px;background:#6366f1;color:white;border:none;border-radius:4px">Start</button>
+<button onclick="stop()" style="padding:6px 16px;background:#ef4444;color:white;border:none;border-radius:4px">Stop</button>
+<script>
+let iv;
+function start(){let s=document.getElementById('m').value*60;clearInterval(iv);iv=setInterval(()=>{s--;document.getElementById('t').textContent=String(Math.floor(s/60)).padStart(2,'0')+':'+String(s%60).padStart(2,'0');if(s<=0){clearInterval(iv);document.getElementById('t').textContent='DONE!'}},1000)}
+function stop(){clearInterval(iv)}
+</script></div>"""},
+    "todo": {"title": "Todo List", "html": """<div style="padding:20px;font-family:monospace;background:#1e293b;color:#e2e8f0;border-radius:8px">
+<input id="n" placeholder="New task" style="padding:8px;background:#334155;color:#e2e8f0;border:none;border-radius:4px;width:70%">
+<button onclick="add()" style="padding:8px 16px;background:#6366f1;color:white;border:none;border-radius:4px">Add</button>
+<ul id="l" style="list-style:none;padding:10px 0"></ul>
+<script>
+function add(){const t=document.getElementById('n').value.trim();if(!t)return;const li=document.createElement('li');li.style.padding='4px 0';li.innerHTML='<input type=checkbox onclick="this.parentElement.style.opacity=this.checked?0.4:1"> '+t;document.getElementById('l').appendChild(li);document.getElementById('n').value=''}
+</script></div>"""},
+    "unit_convert": {"title": "Unit Converter", "html": """<div style="padding:20px;font-family:monospace;background:#1e293b;color:#e2e8f0;border-radius:8px;text-align:center">
+<input id="v" type="number" value="1" style="padding:8px;background:#334155;color:#e2e8f0;border:none;border-radius:4px;width:120px">
+<select id="f" style="padding:8px;background:#334155;color:#e2e8f0;border:none;border-radius:4px">
+<option value="m">m</option><option value="km">km</option><option value="mi">mi</option><option value="ft">ft</option>
+<option value="kg">kg</option><option value="lb">lb</option>
+</select>
+<select id="t" style="padding:8px;background:#334155;color:#e2e8f0;border:none;border-radius:4px">
+<option value="m">m</option><option value="km">km</option><option value="mi">mi</option><option value="ft">ft</option>
+<option value="kg">kg</option><option value="lb">lb</option>
+</select>
+<button onclick="cv()" style="padding:8px 16px;background:#6366f1;color:white;border:none;border-radius:4px">Convert</button>
+<p id="r"></p>
+<script>
+const M={m:1,km:1000,mi:1609.34,ft:0.3048};
+const K={kg:1,lb:0.453592};
+function cv(){const v=parseFloat(document.getElementById('v').value),f=document.getElementById('f').value,t=document.getElementById('t').value;
+if(f in M&&t in M){document.getElementById('r').textContent=(v*M[f]/M[t]).toFixed(4)+' '+t}
+else if(f in K&&t in K){document.getElementById('r').textContent=(v*K[f]/K[t]).toFixed(4)+' '+t}
+else{document.getElementById('r').textContent='incompatible units'}}
+</script></div>"""},
+}
+
+# ============================================================================
+# SMALL HELPERS (also used by brain.py)
+# ============================================================================
+def _short_args(args):
+    try:
+        s = json.dumps(args, default=str)
+        return s if len(s) < 70 else s[:67] + "…"
+    except Exception: return str(args)[:70]
+
+def _encode_image(data, max_width=1024):
+    if not data: raise ValueError("empty image")
+    if PIL_OK:
+        import io
+        img = _PILImage.open(io.BytesIO(data))
+        if img.mode not in ("RGB", "L"): img = img.convert("RGB")
+        if img.width > max_width:
+            ratio = max_width / img.width
+            img = img.resize((max_width, max(1, int(img.height * ratio))), _PILImage.LANCZOS)
+        buf = io.BytesIO(); img.save(buf, format="PNG", optimize=True)
+        png = buf.getvalue()
+        if len(png) <= 1_000_000: return base64.b64encode(png).decode("ascii"), "image/png"
+        buf = io.BytesIO(); img.save(buf, format="JPEG", quality=85, optimize=True)
+        return base64.b64encode(buf.getvalue()).decode("ascii"), "image/jpeg"
+    if len(data) > 1_500_000: raise ValueError("image too large and Pillow not installed")
+    return base64.b64encode(data).decode("ascii"), "image/png"
+
+class CancelToken:
+    def __init__(self): self._ev = threading.Event()
+    def cancel(self): self._ev.set()
+    def is_cancelled(self): return self._ev.is_set()
+
+class TaskCancelled(Exception): pass
+
+class AuditLog:
+    _lock = threading.Lock()
+    @classmethod
+    def write(cls, action, args, ok, note=""):
+        try:
+            with cls._lock:
+                line = json.dumps({"ts": datetime.now().isoformat(timespec="seconds"),
+                                    "action": action,
+                                    "args": redact(json.dumps(args, default=str))[:1500],
+                                    "ok": bool(ok), "note": redact(note)[:300]})
+                os.makedirs(os.path.dirname(AUDIT_FILE), exist_ok=True)
+                with open(AUDIT_FILE, "a", encoding="utf-8") as f: f.write(line + "\n")
+        except Exception: pass
+
+class ScheduleStore:
+    def __init__(self):
+        self.items = []; self.lock = threading.Lock(); self._load()
+    def _load(self):
+        if os.path.exists(SCHEDULES_FILE):
+            try:
+                data = json.load(open(SCHEDULES_FILE, encoding="utf-8"))
+                if isinstance(data, list): self.items = data
+            except Exception: self.items = []
+    def save(self):
+        try: atomic_write_json(SCHEDULES_FILE, self.items)
+        except Exception as e: logging.warning(f"schedule save: {e}")
+    def add(self, agent, input_, run_at, repeat="none"):
+        s = {"id": uuid.uuid4().hex[:8], "agent": agent, "input": input_,
+             "run_at": run_at, "repeat": repeat, "enabled": True,
+             "status": "pending", "last_run": None, "last_output": "",
+             "created": datetime.now().isoformat(timespec="seconds")}
+        with self.lock: self.items.append(s); self.save()
+        return dict(s)
+    def update(self, sid, **kw):
+        with self.lock:
+            for s in self.items:
+                if s["id"] == sid: s.update(kw); break
+            self.save()
+    def remove(self, sid):
+        with self.lock: self.items = [s for s in self.items if s["id"] != sid]; self.save()
+    def get(self, sid):
+        with self.lock:
+            for s in self.items:
+                if s["id"] == sid: return dict(s)
+        return None
+    def all(self):
+        with self.lock: return [dict(s) for s in self.items]
+    def due(self):
+        now = datetime.now(); out = []
+        with self.lock:
+            for s in self.items:
+                if not s.get("enabled", True): continue
+                if s.get("status") == "running": continue
+                try: when = datetime.fromisoformat(s["run_at"])
+                except Exception: continue
+                if when <= now: out.append(dict(s))
+        return out
+    def mark_running(self, sid):
+        self.update(sid, status="running",
+                    last_run=datetime.now().isoformat(timespec="seconds"))
+    def mark_done(self, sid, output):
+        with self.lock:
+            for s in self.items:
+                if s["id"] != sid: continue
+                s["last_output"] = (output or "")[:2000]
+                repeat = s.get("repeat", "none")
+                if repeat and repeat != "none":
+                    s["status"] = "pending"
+                    try:
+                        when = datetime.fromisoformat(s["run_at"])
+                        delta = {"hourly": timedelta(hours=1), "daily": timedelta(days=1),
+                                  "weekly": timedelta(weeks=1)}.get(repeat)
+                        if delta: s["run_at"] = (when + delta).isoformat(timespec="seconds")
+                    except Exception: pass
+                else: s["status"] = "done"
+                break
+            self.save()
+
+class Scheduler:
+    def __init__(self, store, agent, bus, tick=30):
+        self.store = store; self.agent = agent; self.bus = bus
+        self.tick = tick; self._stop = threading.Event(); self._thread = None
+    def start(self):
+        if self._thread and self._thread.is_alive(): return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+    def stop(self): self._stop.set()
+    def _loop(self):
+        while not self._stop.is_set():
+            try: self._check()
+            except Exception as e: logging.warning(f"scheduler: {e}")
+            self._stop.wait(self.tick)
+    def _check(self):
+        for sched in self.store.due(): self._fire(sched)
+    def _fire(self, sched):
+        sid = sched["id"]; self.store.mark_running(sid)
+        def cb(out):
+            self.store.mark_done(sid, out)
+            self.bus.publish({"type": "schedule_fired", "schedule_id": sid,
+                              "agent": sched.get("agent"), "output": (out or "")[:200]})
+        try: self.agent.run_agent(sched["agent"], sched["input"], cb)
+        except Exception as e:
+            logging.warning(f"schedule fire: {e}")
+            self.store.mark_done(sid, f"error: {e}")
+
+# ============================================================================
+# PUBLIC SURFACE — keep the names the old single-file module exposed
+# ============================================================================
+__all__ = [n for n in dir() if not n.startswith("_")] + ["_encode_image", "_short_args", "_which", "_is_termux", "_has_pkg_mgr", "_s", "_str", "_int", "_bool", "_d", "_pip_install", "_pkg_install", "_PILImage", "REQUESTS_OK", "PIL_OK", "ET_OK"]
